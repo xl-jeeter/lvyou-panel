@@ -47,7 +47,8 @@ function showLoginPage() {
     <div style="max-width:420px;margin:80px auto;text-align:center">
       <h2 style="margin-bottom:16px">🔐 需要登录</h2>
       <p style="font-size:13px;color:var(--sub);margin-bottom:24px">
-        首次部署的 API 密钥已自动生成并打印在服务日志中（docker logs device-panel / journalctl -u lvyou-panel）。
+        首次部署的 API 密钥已自动生成并打印在服务日志中。
+        查看方式：<code>docker logs &lt;容器名&gt;</code> 或 <code>journalctl -u lvyou-panel</code>。
       </p>
       <form onsubmit="doLogin(event)">
         <div class="form-group" style="margin-bottom:16px">
