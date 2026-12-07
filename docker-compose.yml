@@ -10,3 +10,4 @@ services:
       - ./data:/data
     environment:
       - TZ=Asia/Shanghai
+      - DATA_DIR=/data

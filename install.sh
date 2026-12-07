@@ -36,7 +36,17 @@ install_docker() {
 
   if ! command -v docker &>/dev/null; then
     echo "Installing Docker..."
-    curl -fsSL https://get.docker.com | sh
+    # 先下载到临时文件并校验，再执行（避免 curl | sh 直接执行未校验内容）
+    local tmp_installer
+    tmp_installer="$(mktemp /tmp/get-docker-XXXXXX.sh)"
+    curl -fsSL https://get.docker.com -o "$tmp_installer"
+    if ! [ -s "$tmp_installer" ] || ! grep -qi "docker" "$tmp_installer"; then
+      rm -f "$tmp_installer"
+      echo "❌ Docker 安装脚本下载或校验失败，请手动安装 Docker 后重试"
+      exit 1
+    fi
+    sh "$tmp_installer"
+    rm -f "$tmp_installer"
     systemctl enable --now docker
   fi
 
@@ -66,6 +76,13 @@ install_native() {
   python3 -m venv "$APP_DIR/venv"
   "$APP_DIR/venv/bin/pip" install -r "$APP_DIR/requirements.txt" -q
 
+  # 使用专用用户运行服务，避免以 root 运行 Web 服务
+  local svc_user="lvyou-panel"
+  if ! id -u "$svc_user" >/dev/null 2>&1; then
+    useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$svc_user"
+  fi
+  chown -R "$svc_user:$svc_user" "$DATA_DIR"
+
   cat > /etc/systemd/system/$SERVICE_NAME.service << SERVICE
 [Unit]
 Description=LvYou Panel - Device Management
@@ -73,7 +90,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=root
+User=$svc_user
+Group=$svc_user
 WorkingDirectory=$APP_DIR
 Environment=DATA_DIR=$DATA_DIR
 ExecStart=$APP_DIR/venv/bin/python3 -m uvicorn app.main:app --host 0.0.0.0 --port $DEFAULT_PORT
@@ -126,6 +144,7 @@ cmd_restore() {
   local f="$1"
   [ -f "$f" ] || { echo "File not found: $f"; exit 1; }
   tar xzf "$f" -C /
+  chown -R lvyou-panel:lvyou-panel "$DATA_DIR" 2>/dev/null || true
   systemctl restart $SERVICE_NAME 2>/dev/null || true
   echo "✅ Restored from $f"
 }

@@ -46,6 +46,12 @@ main{max-width:1400px;margin:0 auto;padding:24px 32px}
 .btn-r{background:var(--danger);color:#fff;border-color:var(--danger)}
 .btn-r:hover{opacity:.9}
 .btn-sm{padding:4px 10px;font-size:12px}
+.btn-d{background:var(--danger);color:#fff;border-color:var(--danger)}
+.btn-d:hover{opacity:.9}
+/* async buttons: disabled + spinner while a request runs */
+.btn:disabled{opacity:.6;cursor:not-allowed}
+.btn.loading{cursor:wait}
+.btn.loading::after{content:'';width:11px;height:11px;border:2px solid currentColor;border-top-color:transparent;border-radius:50%;animation:s .6s linear infinite;flex-shrink:0}
 /* table */
 .tbl{width:100%;border-collapse:collapse;font-size:13px}
 .tbl th,.tbl td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--border)}
@@ -102,6 +108,20 @@ main{max-width:1400px;margin:0 auto;padding:24px 32px}
 /* refresh bar */
 .refresh-bar{display:flex;align-items:center;justify-content:center;gap:8px;font-size:13px;color:var(--sub);margin-bottom:16px}
 .mr{display:none}
+/* empty state */
+.empty-state{text-align:center;padding:40px 16px;color:var(--sub)}
+.empty-state .empty-icon{font-size:40px;margin-bottom:8px}
+.empty-state .empty-text{font-size:15px;font-weight:600;color:var(--text);margin-bottom:4px}
+.empty-state .empty-hint{font-size:13px;margin-bottom:16px;line-height:1.6}
+/* device card sms store row */
+.sms-store-row{padding:8px 16px;border-top:1px solid var(--border);font-size:12px;color:var(--sub);display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+/* API auth status badge (top bar) */
+.api-badge{position:absolute;right:24px;border:1px solid var(--border);background:var(--card);border-radius:999px;padding:5px 12px;font-size:12px;font-weight:600;color:var(--sub);cursor:pointer;display:inline-flex;align-items:center;gap:4px;transition:all .2s;font-family:inherit}
+.api-badge:hover{border-color:var(--c);color:var(--c)}
+.api-badge.on{color:var(--c);border-color:rgba(16,185,129,.4);background:rgba(16,185,129,.08)}
+/* keyboard accessibility */
+.name-edit:focus-visible{outline:2px solid var(--c);outline-offset:2px;border-radius:4px}
+.tbl td.content:focus-visible{outline:2px solid var(--c);outline-offset:-2px}
 /* editable name */
 .name-edit{cursor:pointer;border-bottom:2px dotted transparent;transition:all .2s}
 .name-edit:hover{border-bottom-color:var(--c)}
@@ -118,8 +138,8 @@ main{max-width:1400px;margin:0 auto;padding:24px 32px}
   .search-bar input{min-width:auto;width:100%}
   .form-row{flex-direction:column}
   .device-card .head{flex-direction:column;align-items:flex-start}
-  .device-card .foot{gap:4px}
-  .device-card .foot .btn{flex:1;justify-content:center;padding:8px 6px;font-size:12px}
+  .device-card .foot{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:0 12px 12px}
+  .device-card .foot .btn{justify-content:center;padding:8px 6px;font-size:12px;min-width:0;white-space:nowrap}
   /* 短信表格移动端优化 */
   .sms-table-container{overflow-x:auto;-webkit-overflow-scrolling:touch;width:100%}
   .sms-table{min-width:700px}
@@ -131,9 +151,25 @@ main{max-width:1400px;margin:0 auto;padding:24px 32px}
   /* 隐藏不重要的列 */
   .tbl th:nth-child(3),.tbl td:nth-child(3){display:none}
   /* 搜索栏移动端优化 */
-  .search-bar{gap:6px}
-  .search-bar input,.search-bar select{padding:10px 12px;font-size:14px}
+  .search-bar{gap:6px;align-items:stretch}
+  .search-bar input,.search-bar select{padding:10px 12px;font-size:14px;width:100%;min-width:0}
   /* 分页移动端优化 */
   .pg{gap:4px}
   .pg button{padding:8px 12px;font-size:14px}
+  /* 顶栏认证徽标随内容排布，避免与 logo 重叠 */
+  .api-badge{position:static;margin:4px auto 0}
+}
+/* 窄屏（≤400px）：确保 375px 宽度下无横向滚动 */
+@media (max-width:400px) {
+  main{padding:12px 8px}
+  .card{padding:14px}
+  .device-card .head .name{word-break:break-all}
+  .device-card .sim-row{flex-wrap:wrap;gap:2px 8px}
+  .device-card .sim-phone{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .device-card .sim-signal{flex-shrink:0}
+  .device-card .foot .btn{white-space:normal;line-height:1.3}
+  .stat-card{padding:12px 6px}
+  .stat-card .num{font-size:24px}
+  .stat-card .label{font-size:12px}
+  .toast{left:12px;right:12px;bottom:12px;text-align:center}
 }

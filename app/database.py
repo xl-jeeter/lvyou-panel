@@ -99,5 +99,23 @@ async def init_db():
             await db.execute("ALTER TABLE sms ADD COLUMN sms_ts INTEGER DEFAULT 0")
         except Exception:
             pass
+        # Migration: dedupe sms rows before adding unique index (older DBs may
+        # contain duplicates from webhook retries; INSERT OR IGNORE relied on it)
+        try:
+            await db.execute("""
+                DELETE FROM sms WHERE id NOT IN (
+                    SELECT MIN(id) FROM sms
+                    GROUP BY device_id, sim_slot, sms_ts, phone, direction
+                )
+            """)
+        except Exception:
+            logger.exception("sms dedupe migration failed")
+        try:
+            await db.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_sms_unique
+                ON sms(device_id, sim_slot, sms_ts, phone, direction)
+            """)
+        except Exception:
+            logger.exception("create sms unique index failed")
         await db.commit()
         logger.info("Database initialized at %s", DB_PATH)

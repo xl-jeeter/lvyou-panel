@@ -7,6 +7,8 @@ import base64
 import json
 import logging
 import os
+import secrets
+import sqlite3
 import time
 import urllib.parse
 from datetime import datetime, timezone, timedelta
@@ -48,6 +50,21 @@ def calc_token(password: str) -> str:
     return hashlib.md5(f"admin|{password}".encode()).hexdigest()
 
 
+def _fmt_ts(ts) -> str:
+    """Format a unix timestamp for display; fall back to 'now' on bad values."""
+    try:
+        return datetime.fromtimestamp(int(ts), tz=CST).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return datetime.now(tz=CST).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _to_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 # ── DingTalk signing (shared logic) ─────────────────────────────
 def _sign_dingtalk_webhook(webhook_url: str, secret: str) -> str:
     """Add timestamp + HMAC signature to DingTalk webhook URL."""
@@ -84,6 +101,11 @@ async def poll_sms(device_id: str, ip: str, token: str):
     """Fetch new SMS from device and cache locally."""
     try:
         async with db_connection() as db:
+            # Device name is the same for every message — query once
+            cur = await db.execute("SELECT name FROM devices WHERE id=?", (device_id,))
+            dev_row = await cur.fetchone()
+            dev_name = dev_row["name"] if dev_row else device_id
+
             for slot_num in ("1", "2"):
                 res = await device_call(ip, token, "querysms", {"p1": "0", "p2": "50", "p4": slot_num})
                 if res.get("code") != 0:
@@ -101,33 +123,33 @@ async def poll_sms(device_id: str, ip: str, token: str):
                 last_ts = (row[0] or 0)
 
                 for msg in results:
-                    sms_ts = msg.get("smsTs", 0)
+                    sms_ts = _to_int(msg.get("smsTs", 0))
                     if sms_ts <= last_ts:
                         continue
                     direction = "sent" if msg.get("dir") == 1 else "received"
                     phone = msg.get("phNum", "")
                     content = msg.get("smsBd", "")
-                    sms_time = datetime.fromtimestamp(sms_ts, tz=CST).strftime("%Y-%m-%d %H:%M:%S")
-                    await db.execute(
-                        """INSERT INTO sms (device_id, sim_slot, phone, content, direction, raw_json, sms_time, sms_ts)
+                    sms_time = _fmt_ts(sms_ts)
+                    cur = await db.execute(
+                        """INSERT OR IGNORE INTO sms (device_id, sim_slot, phone, content, direction, raw_json, sms_time, sms_ts)
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                         (device_id, f"sim{slot_num}", phone, content, direction,
                          json.dumps(msg, ensure_ascii=False), sms_time, sms_ts)
                     )
-                    # Get device name for notification
-                    cur = await db.execute("SELECT name FROM devices WHERE id=?", (device_id,))
-                    dev_row = await cur.fetchone()
-                    dev_name = dev_row["name"] if dev_row else device_id
-                    asyncio.create_task(notify_new_sms(dev_name, f"sim{slot_num}", phone, content, direction))
+                    # Only notify when the row was actually inserted
+                    if cur.rowcount:
+                        asyncio.create_task(notify_new_sms(dev_name, f"sim{slot_num}", phone, content, direction))
                 await db.commit()
-    except Exception as e:
-        logger.error("poll_sms error for %s: %s", device_id, e, exc_info=True)
+    except Exception:
+        logger.exception("poll_sms error for %s", device_id)
 
 
 # ── Lifespan ────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    await ensure_api_key()
+    await warn_open_webhook()
     asyncio.create_task(sms_polling_loop())
     logger.info("LvYou Panel started")
     yield
@@ -151,31 +173,65 @@ async def _get_api_key():
             row = await cur.fetchone()
         return row["value"] if row else ""
     except Exception:
+        logger.exception("failed to read api_key from config")
         return ""
+
+
+async def ensure_api_key():
+    """First deploy: generate a random API key, persist it and log it once."""
+    async with db_connection() as db:
+        cur = await db.execute("SELECT value FROM config WHERE key='api_key'")
+        row = await cur.fetchone()
+        if row and row["value"]:
+            return
+        key = secrets.token_urlsafe(32)
+        await db.execute(
+            "INSERT OR REPLACE INTO config (key, value) VALUES ('api_key', ?)", (key,)
+        )
+        await db.commit()
+    logger.warning("=" * 64)
+    logger.warning("首次部署：已自动生成 API 密钥，请立即保存（只显示一次）：")
+    logger.warning("    %s", key)
+    logger.warning("打开面板登录时需要输入该密钥。")
+    logger.warning("=" * 64)
+
+
+async def warn_open_webhook():
+    """Log a warning when /webhook has no IP whitelist configured."""
+    try:
+        async with db_connection() as db:
+            cur = await db.execute("SELECT value FROM config WHERE key='webhook_ips'")
+            row = await cur.fetchone()
+    except Exception:
+        logger.exception("failed to read webhook_ips from config")
+        return
+    if not row or not (row["value"] or "").strip():
+        logger.warning(
+            "config 中未配置 webhook_ips，/webhook 将放行所有来源 IP；"
+            "建议设置 webhook_ips（逗号分隔）白名单以收紧访问。"
+        )
 
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     """Protect /api/* endpoints with X-API-Key header."""
     path = request.url.path
-    # Skip auth for: static files, HTML pages, webhook, auth endpoint
+    # Skip auth for: static files, HTML pages, auth/health endpoints
     if (
         not path.startswith("/api/")
-        or path == "/api/auth"
-        or path == "/webhook"
+        or path in ("/api/auth", "/api/health")
         or path.startswith("/static/")
     ):
         return await call_next(request)
 
     stored_key = await _get_api_key()
-    # If no API key is configured, skip auth (initial setup)
     if not stored_key:
-        return await call_next(request)
+        # Should not happen (key is generated at startup) — fail closed.
+        return JSONResponse({"detail": "API key not initialized"}, status_code=503)
 
     provided = request.headers.get("X-API-Key", "")
-    if not provided:
-        provided = request.query_params.get("api_key", "")
-    if provided != stored_key:
+    # Header only: query params would leak the key into logs/referrers
+    if not hmac.compare_digest(provided.encode("utf-8"), stored_key.encode("utf-8")):
         return JSONResponse({"detail": "Unauthorized"}, status_code=401)
     return await call_next(request)
 
@@ -186,9 +242,15 @@ async def api_auth(data: dict):
     stored_key = await _get_api_key()
     if not stored_key:
         return {"ok": True, "needsSetup": True}
-    provided = data.get("api_key", "")
-    if provided != stored_key:
+    provided = str(data.get("api_key", ""))
+    if not hmac.compare_digest(provided.encode("utf-8"), stored_key.encode("utf-8")):
         raise HTTPException(401, "Invalid API key")
+    return {"ok": True}
+
+
+@app.get("/api/health")
+async def api_health():
+    """Liveness probe (unauthenticated)."""
     return {"ok": True}
 
 # Serve static files
@@ -210,9 +272,9 @@ async def sms_polling_loop():
                 try:
                     await poll_sms(dev["id"], dev["ip"], dev["token"])
                 except Exception:
-                    pass
+                    logger.exception("sms polling failed for device %s", dev.get("id"))
         except Exception:
-            pass
+            logger.exception("sms polling loop iteration failed")
         await asyncio.sleep(60)  # Poll every 60 seconds
 
 
@@ -232,6 +294,7 @@ async def send_dingtalk(msg: str):
         webhook_url = row["value"]
         secret = row2["value"] if row2 else ""
     except Exception:
+        logger.exception("failed to read dingtalk config")
         return False
     try:
         signed_url = _sign_dingtalk_webhook(webhook_url, secret)
@@ -240,6 +303,7 @@ async def send_dingtalk(msg: str):
         async with session.post(signed_url, json=payload, timeout=aiohttp.ClientTimeout(total=5)) as resp:
             return resp.status == 200
     except Exception:
+        logger.warning("dingtalk push failed", exc_info=True)
         return False
 
 
@@ -276,12 +340,20 @@ async def logs_page():
 
 
 # ── API: Devices ────────────────────────────────────────────────
+def _public_device(row) -> dict:
+    """Device row with the control token masked (never expose it to the browser)."""
+    d = dict(row)
+    if d.get("token"):
+        d["token"] = "***"
+    return d
+
+
 @app.get("/api/devices")
 async def api_devices():
     async with db_connection() as db:
         cur = await db.execute("SELECT * FROM devices ORDER BY created_at DESC")
         rows = await cur.fetchall()
-    return [dict(r) for r in rows]
+    return [_public_device(r) for r in rows]
 
 
 @app.post("/api/devices")
@@ -347,10 +419,25 @@ async def api_update_device(device_id: str, data: dict):
 # ── API: Webhook ────────────────────────────────────────────────
 # TODO: Add HMAC signature verification when device firmware supports it.
 # For now, webhook is auth-free (devices push directly).
-# Optional: set 'webhook_ips' in config to whitelist specific device IPs.
+# Set 'webhook_ips' in config (comma separated) to whitelist specific device IPs.
 @app.post("/webhook")
 async def api_webhook(request: Request):
     """Receive push messages from devices (SMS, call, etc.)"""
+    # Optional IP whitelist
+    try:
+        async with db_connection() as db:
+            cur = await db.execute("SELECT value FROM config WHERE key='webhook_ips'")
+            row = await cur.fetchone()
+    except Exception:
+        logger.exception("failed to read webhook_ips from config")
+        return JSONResponse({"detail": "Internal error"}, status_code=500)
+    allowed = [ip.strip() for ip in (row["value"] if row else "").split(",") if ip.strip()]
+    if allowed:
+        client_ip = request.client.host if request.client else ""
+        if client_ip not in allowed:
+            logger.warning("webhook rejected: %s not in webhook_ips whitelist", client_ip)
+            return JSONResponse({"detail": "Forbidden"}, status_code=403)
+
     try:
         ct = request.headers.get("content-type", "")
         if "application/json" in ct:
@@ -361,51 +448,68 @@ async def api_webhook(request: Request):
             decoded = unquote(body.decode("utf-8"))
             data = dict(parse_qsl(decoded))
     except Exception:
-        return {"status": "bad_request"}
+        logger.warning("webhook: malformed request body", exc_info=True)
+        return JSONResponse({"detail": "Bad request"}, status_code=400)
 
-    msg_type = int(data.get("type", 0))
+    try:
+        msg_type = int(data.get("type", 0))
+    except (TypeError, ValueError):
+        return JSONResponse({"detail": "Invalid 'type' field"}, status_code=400)
     dev_id = data.get("devId", "")
 
     if msg_type == 501:  # New SMS received
         slot = f"sim{data.get('slot', 1)}"
         phone = data.get("phNum", "")
         content = data.get("smsBd", "")
-        sms_ts = int(data.get("smsTs", 0)) // 1000  # ms -> seconds
+        sms_ts = _to_int(data.get("smsTs", 0)) // 1000  # ms -> seconds
         if not sms_ts:
-            sms_ts = int(data.get("msgTs", 0))
-        sms_time = datetime.fromtimestamp(sms_ts, tz=CST).strftime("%Y-%m-%d %H:%M:%S")
+            sms_ts = _to_int(data.get("msgTs", 0))
+        sms_time = _fmt_ts(sms_ts)
 
         async with db_connection() as db:
-            await db.execute(
-                """INSERT OR IGNORE INTO sms (device_id, sim_slot, phone, content, direction, raw_json, sms_time, sms_ts)
-                   VALUES (?, ?, ?, ?, 'received', ?, ?, ?)""",
-                (dev_id, slot, phone, content, json.dumps(data, ensure_ascii=False), sms_time, sms_ts)
-            )
-            await db.commit()
+            try:
+                cur = await db.execute(
+                    """INSERT OR IGNORE INTO sms (device_id, sim_slot, phone, content, direction, raw_json, sms_time, sms_ts)
+                       VALUES (?, ?, ?, ?, 'received', ?, ?, ?)""",
+                    (dev_id, slot, phone, content, json.dumps(data, ensure_ascii=False), sms_time, sms_ts)
+                )
+                inserted = cur.rowcount
+                await db.commit()
+            except sqlite3.IntegrityError:
+                # OR IGNORE doesn't cover FK violations: device not registered
+                logger.warning("webhook: sms push from unknown device %r rejected", dev_id)
+                return JSONResponse({"detail": "Unknown device"}, status_code=400)
             # Get device name for notification
             cur = await db.execute("SELECT name FROM devices WHERE id=?", (dev_id,))
             dev_row = await cur.fetchone()
             dev_name = dev_row["name"] if dev_row else dev_id
-        asyncio.create_task(notify_new_sms(dev_name, slot, phone, content, "received"))
+        if inserted:  # dedupe: only notify for newly inserted rows
+            asyncio.create_task(notify_new_sms(dev_name, slot, phone, content, "received"))
 
     elif msg_type == 502:  # Sent SMS success
         slot = f"sim{data.get('slot', 1)}"
         phone = data.get("phNum", "")
         content = data.get("smsBd", "")
-        sms_ts = int(data.get("devSmsTs", data.get("msgTs", 0)))
-        sms_time = datetime.fromtimestamp(sms_ts, tz=CST).strftime("%Y-%m-%d %H:%M:%S")
+        sms_ts = _to_int(data.get("devSmsTs", data.get("msgTs", 0)))
+        sms_time = _fmt_ts(sms_ts)
 
         async with db_connection() as db:
-            await db.execute(
-                """INSERT OR IGNORE INTO sms (device_id, sim_slot, phone, content, direction, raw_json, sms_time, sms_ts)
-                   VALUES (?, ?, ?, ?, 'sent', ?, ?, ?)""",
-                (dev_id, slot, phone, content, json.dumps(data, ensure_ascii=False), sms_time, sms_ts)
-            )
-            await db.commit()
+            try:
+                cur = await db.execute(
+                    """INSERT OR IGNORE INTO sms (device_id, sim_slot, phone, content, direction, raw_json, sms_time, sms_ts)
+                       VALUES (?, ?, ?, ?, 'sent', ?, ?, ?)""",
+                    (dev_id, slot, phone, content, json.dumps(data, ensure_ascii=False), sms_time, sms_ts)
+                )
+                inserted = cur.rowcount
+                await db.commit()
+            except sqlite3.IntegrityError:
+                logger.warning("webhook: sms push from unknown device %r rejected", dev_id)
+                return JSONResponse({"detail": "Unknown device"}, status_code=400)
             cur = await db.execute("SELECT name FROM devices WHERE id=?", (dev_id,))
             dev_row = await cur.fetchone()
             dev_name = dev_row["name"] if dev_row else dev_id
-        asyncio.create_task(notify_new_sms(dev_name, slot, phone, content, "sent"))
+        if inserted:  # dedupe: only notify for newly inserted rows
+            asyncio.create_task(notify_new_sms(dev_name, slot, phone, content, "sent"))
 
     return {"status": "ok"}
 
@@ -421,7 +525,7 @@ async def api_device_status(device_id: str):
 
     dev = dict(row)
     res = await device_call(dev["ip"], dev["token"], "stat", timeout=10)
-    return {"device": dev, "status": res}
+    return {"device": _public_device(dev), "status": res}
 
 
 @app.get("/api/devices/status/all")
@@ -436,7 +540,7 @@ async def api_all_status():
             res = await device_call(dev["ip"], dev["token"], "stat", timeout=3)
         except Exception:
             res = {"code": -1, "note": "offline"}
-        return {"device": dev, "status": res}
+        return {"device": _public_device(dev), "status": res}
 
     results = await asyncio.gather(*[fetch_status(d) for d in devices])
     return results
@@ -544,18 +648,30 @@ async def api_refresh_sms(device_id: str):
 
 
 # ── API: Settings ──────────────────────────────────────────────
+_SECRET_CONFIG_KEYS = {"api_key", "dingtalk_secret"}
+
+
 @app.get("/api/settings")
 async def api_get_settings():
     async with db_connection() as db:
         cur = await db.execute("SELECT key, value FROM config")
         rows = await cur.fetchall()
-    return {r["key"]: r["value"] for r in rows}
+    cfg = {r["key"]: r["value"] for r in rows}
+    out = dict(cfg)
+    out["has_api_key"] = bool(cfg.get("api_key"))
+    # Never return secrets in plaintext
+    for k in _SECRET_CONFIG_KEYS:
+        out[k] = "***" if cfg.get(k) else ""
+    return out
 
 
 @app.post("/api/settings")
 async def api_save_settings(data: dict):
     async with db_connection() as db:
         for key, value in data.items():
+            # Masked or empty secret values mean "keep the stored one"
+            if key in _SECRET_CONFIG_KEYS and str(value) in ("***", ""):
+                continue
             await db.execute("INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)", (key, str(value)))
         await db.commit()
     return {"ok": True}
@@ -661,12 +777,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <a href="/sms" class="__NAV_SMS__">短信记录</a>
 <a href="/logs" class="__NAV_LOG__">通话记录</a>
 <a href="/devices" class="__NAV_DEV__">设备管理</a>
+<button type="button" class="api-badge" id="apiBadge" onclick="goSettings()" title="API 认证状态，点击前往设置">🔒 <span id="apiBadgeText">认证检查中…</span></button>
 </nav>
 
 <main>
 <div id="page-dashboard" class="__PAGE_DASH__">
   <div class="refresh-bar"><span>最后刷新：</span><span id="lastRefresh">-</span>
-    <button class="btn btn-sm" onclick="refreshAll()" id="refreshBtn">🔄 刷新</button>
+    <button class="btn btn-sm" onclick="refreshAll(this)" id="refreshBtn">🔄 刷新</button>
   </div>
   <div class="stats-grid" id="statsCards"></div>
   <div class="card" style="margin-bottom:16px;overflow:hidden">
@@ -680,15 +797,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <input id="dingtalkWebhook" placeholder="Webhook 地址" style="flex:2;min-width:160px;padding:8px;border:1px solid var(--border);border-radius:8px;font-size:12px">
           <input id="dingtalkSecret" placeholder="加签密钥(可选)" style="flex:1;min-width:120px;padding:8px;border:1px solid var(--border);border-radius:8px;font-size:12px">
-          <button class="btn btn-p btn-sm" onclick="saveDingtalk()">保存</button>
-          <button class="btn btn-sm" onclick="testDingtalk()">测试</button>
+          <button class="btn btn-p btn-sm" onclick="saveDingtalk(this)">保存</button>
+          <button class="btn btn-sm" onclick="testDingtalk(this)">测试</button>
         </div>
       </div>
       <div style="margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--border)">
         <div style="font-size:13px;font-weight:600;margin-bottom:5px">🔑 API 密钥</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-          <input id="apiKeyInput" type="password" placeholder="留空则关闭认证" style="flex:2;min-width:160px;padding:8px;border:1px solid var(--border);border-radius:8px;font-size:12px">
-          <button class="btn btn-p btn-sm" onclick="saveApiKey()">保存</button>
+          <input id="apiKeyInput" type="password" placeholder="输入新密钥以更换（留空保持不变）" style="flex:2;min-width:160px;padding:8px;border:1px solid var(--border);border-radius:8px;font-size:12px">
+          <button class="btn btn-p btn-sm" onclick="saveApiKey(this)">保存</button>
           <span id="apiKeyStatus" style="font-size:11px;color:var(--sub)"></span>
         </div>
       </div>
