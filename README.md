@@ -110,7 +110,7 @@ p={"type":"sms","bd":"短信正文","ph":"+8613800138000","tm":"1796633457",
 在前端「设置」页或直接写数据库配置项 `webhook_ips`，值为逗号分隔的 IP 列表：
 
 ```
-192.168.50.101,192.168.50.102
+192.168.1.101,192.168.1.102
 ```
 
 配置后，不在名单里的来源推送会返回 403。
@@ -141,6 +141,7 @@ docker compose up -d
 |------|------|--------|
 | `TZ` | 时区 | `Asia/Shanghai` |
 | `DATA_DIR` | 数据目录，存放 SQLite 数据库与配置 | 容器内 `/data`，源码运行时为项目下 `data/` |
+| `REC_KEY` | **通话录音加密主密钥**，见下节。不设置则录音功能自动禁用 | 无 |
 
 > 升级提示：早期镜像未设置 `DATA_DIR`，容器重建会丢数据。当前 Dockerfile 已固定为 `/data`，
 > 请确保卷挂载到该路径。
@@ -150,6 +151,123 @@ docker compose up -d
 | 路径 | 说明 |
 |------|------|
 | `/data` | 数据库和配置文件 |
+| `/data/recordings/<设备ID>/` | 通话录音密文（`.amr.enc`），按设备分目录 |
+
+## 通话录音
+
+设备能把通话录音 POST 到面板，面板加密后存本机，不自动清理。
+
+### ⚠️ `REC_KEY` 是唯一解密凭据
+
+> **这一节是整个项目里最需要认真对待的部分。**
+>
+> 录音使用 **AES-256-GCM** 加密后落盘，密钥只存在于环境变量 `REC_KEY` 中。
+> 数据库里没有密钥，程序里没有默认密钥，**也没有任何后门或找回途径**。
+>
+> **`REC_KEY` 一旦丢失或填错，历史录音将永久无法解密。**
+> 这不是设计缺陷，是加密的应有之义——如果密钥能找回，加密就等于没有。
+>
+> 后果具体是什么：磁盘上 `recordings/` 目录里的文件还在，但全是无法还原的
+> 密文二进制。换新密钥也解不开旧文件，因为每个文件都是用旧密钥加密的。
+>
+> **务必做到：**
+> 1. **生成后立刻备份 `REC_KEY` 到密码管理器**，不要只留在 `docker-compose.yml` 里。
+> 2. 备份一份 `docker-compose.yml`（含 `REC_KEY`）到离线位置或加密存储。
+> 3. 定期确认备份可用——没有备份的密钥，等同于随时会丢的密钥。
+> 4. **不要把 `REC_KEY` 提交到 Git，不要发到聊天工具里。**
+
+### 生成密钥
+
+```bash
+# 方式一：64 位 hex（推荐）
+python3 -c "import secrets; print(secrets.token_hex(32))"
+
+# 方式二：任意口令，面板会用 SHA-256 派生实际密钥
+#        （不推荐：口令熵通常远低于随机 32 字节）
+```
+
+写入 `docker-compose.yml`：
+
+```yaml
+services:
+  panel:
+    environment:
+      - TZ=Asia/Shanghai
+      - DATA_DIR=/data
+      - REC_KEY=把上面生成的字符串粘在这里
+```
+
+或源码运行：
+
+```bash
+export REC_KEY=$(python3 -c "import secrets; print(secrets.token_hex(32))")
+```
+
+**没设置 `REC_KEY` 时**：面板正常启动，录音相关功能关闭，设备上报的录音会被拒绝并记录 WARN 日志。通话记录、短信功能不受影响。
+
+### 设备端配置
+
+在设备的「设备管理后台 → 推送设置」里：
+
+1. **录音上报地址**（`telRecordUrl`）填 `http://<面板IP>:34567/webhook`
+2. 勾选事件 **695**（录音上报成功）、**696**（录音上报失败）
+3. 与短信推送共用同一个地址即可，面板按 `Content-Type` 自动区分
+
+### 上报协议（实测）
+
+设备用 `multipart/form-data` 上传音频，只有一个 part：
+
+```
+Content-Type: multipart/form-data; boundary=!LvYouTiGf93TebY9z!
+
+--!LvYouTiGf93TebY9z!
+Content-Disposition: form-data; name="media"; filename="1796684313.amr"
+
+<AMR-NB 二进制，魔数 #!AMR\n>
+--!LvYouTiGf93TebY9z!--
+```
+
+关键点：
+
+- 字段名固定为 `media`，没有别的元数据字段
+- **`filename` 的数字部分就是 `telStartTs`**，靠它关联到具体通话
+- **报文本身不含设备 ID**。面板先用来源 IP 反查设备；查不到时，
+  用 `telStartTs` 反查通话记录里的 `device_id`（设备换 IP 也不会认错）
+- 音频是 **AMR-NB**（运营商电话录音的常见格式），不是 MP3/WAV
+
+### 落盘与读取
+
+```
+/data/recordings/<device_id>/<telStartTs>.amr.enc
+```
+
+密文格式：
+
+```
+"REC1" (4字节魔数) + nonce (12字节，每文件随机) + AES-GCM 密文+认证标签
+```
+
+- 每个文件独立随机 `nonce`，不存在 nonce 复用风险
+- 写入采用「临时文件 → fsync → rename」原子操作，断电不会留半截文件
+- GCM 认证标签保证密文被篡改时解密会失败，而不是返回错误数据
+
+通过 API 读取时在服务端解密并返回 `audio/amr`：
+
+```bash
+curl -H "X-API-Key: <你的API密钥>" \
+  http://<面板IP>:34567/api/calls/14/recording -o call.amr
+```
+
+### 关于播放
+
+**浏览器普遍不支持 AMR 原生播放。** 面板的「▶ 播放」按钮在 Chrome/Firefox/Safari
+上大概率会提示下载，这是格式限制不是故障。用 VLC / PotPlayer / ffplay 打开即可。
+
+需要网页内直接播放的话，需要接入 ffmpeg 转码为 MP3/Opus，当前未实现。
+
+### 不自动清理
+
+录音**永不自动删除**。磁盘占用会随通话量持续增长，请自行规划容量或定期归档。
 
 ## 健康检查
 
