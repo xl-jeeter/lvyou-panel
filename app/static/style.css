@@ -138,6 +138,8 @@ main{max-width:1400px;margin:0 auto;padding:24px 32px}
   .search-bar input{min-width:auto;width:100%}
   .form-row{flex-direction:column}
   .device-card .head{flex-direction:column;align-items:flex-start}
+  /* 设备名可点击（改名），保证触屏可点区域 */
+  .device-card .head .name-edit{display:inline-flex;align-items:center;min-height:44px;min-width:44px}
   .device-card .foot{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:0 12px 12px}
   .device-card .foot .btn{justify-content:center;padding:8px 6px;font-size:12px;min-width:0;white-space:nowrap}
   /* 短信表格移动端优化 */
@@ -158,6 +160,17 @@ main{max-width:1400px;margin:0 auto;padding:24px 32px}
   .pg button{padding:8px 12px;font-size:14px}
   /* 顶栏认证徽标随内容排布，避免与 logo 重叠 */
   .api-badge{position:static;margin:4px auto 0}
+  /* 触屏：最小可点区域 44px（Apple HIG / Material 基准） */
+  nav a{padding:12px 12px;min-height:44px;display:inline-flex;align-items:center}
+  .btn{min-height:44px;padding:10px 14px;font-size:14px}
+  .btn-sm{min-height:38px;padding:8px 12px;font-size:13px}
+  .device-card .foot .btn{min-height:44px;padding:10px 6px}
+  .api-badge{min-height:36px;display:inline-flex;align-items:center;padding:0 12px}
+  .pg button{min-height:44px;min-width:44px;padding:0 12px}
+  .search-bar input,.search-bar select{min-height:44px}
+  .form-group input,.form-group select{min-height:44px}
+  /* 表格内的小操作按钮不需要 44px，但也别太小 */
+  .tbl .btn-sm{min-height:36px;padding:6px 10px}
 }
 /* 窄屏（≤400px）：确保 375px 宽度下无横向滚动 */
 @media (max-width:400px) {
