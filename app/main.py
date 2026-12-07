@@ -637,30 +637,73 @@ async def api_webhook(request: Request):
             asyncio.create_task(notify_new_sms(dev_name, slot, phone, content, "sent"))
 
     elif msg_type in _CALL_EVENTS:  # 通话事件 601/602/603/620/621/622/623
-        direction, action = _CALL_EVENTS[msg_type]
+        #
+        # 固件真实字段（实测 X31v162）：
+        #   telDir          1=来电 0=去电
+        #   telStartTs      振铃开始时刻（同一通电话的三个事件共用，作为关联键）
+        #   telConnectedTs  接通时刻（未接通为 0）
+        #   telEndTs        挂断时刻（未挂断为 0）
+        #   phNum / slot / devId
+        #
+        # 一通电话会产生多行事件（601 振铃 → 602 接通 → 603 挂断），
+        # 它们共享同一个 telStartTs，用这个键合并成一行，逐步更新状态和时长。
+        direction = "outgoing" if _to_int(data.get("telDir", 1)) == 0 else "incoming"
         slot = f"sim{data.get('slot', 1)}"
         phone = data.get("phNum", "")
-        # 通话事件里时长字段各固件叫法不一，依次尝试
-        duration = _to_int(data.get("duration", data.get("dur", data.get("callDur", 0))))
-        call_ts = _to_int(data.get("smsTs", data.get("tm", data.get("msgTs", 0))))
-        if call_ts > 10_000_000_000:
-            call_ts //= 1000
-        call_time = _fmt_ts(call_ts)
+
+        tel_start = _to_int(data.get("telStartTs", 0))
+        tel_conn = _to_int(data.get("telConnectedTs", 0))
+        tel_end = _to_int(data.get("telEndTs", 0))
+        if tel_start > 10_000_000_000:
+            tel_start //= 1000
+        if tel_conn > 10_000_000_000:
+            tel_conn //= 1000
+        if tel_end > 10_000_000_000:
+            tel_end //= 1000
+        # 兜底：老固件若无 telStartTs，退回 msgTs
+        if not tel_start:
+            tel_start = _to_int(data.get("msgTs", 0))
+            if tel_start > 10_000_000_000:
+                tel_start //= 1000
+
+        # 时长 = 挂断 - 接通；只有真正接通过才有值
+        duration = (tel_end - tel_conn) if (tel_conn and tel_end and tel_end >= tel_conn) else 0
+
+        # 该事件自身的状态
+        action = _CALL_EVENTS[msg_type][1]
+        call_time = _fmt_ts(tel_start or _to_int(data.get("msgTs", 0)))
 
         async with db_connection() as db:
             try:
-                await db.execute(
-                    """INSERT INTO call_logs
-                       (device_id, sim_slot, phone, direction, action, duration, raw_json, call_time)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (dev_id, slot, phone, direction, action, duration,
-                     json.dumps(data, ensure_ascii=False), call_time)
+                # 先用 telStartTs 找同一通电话的已有记录（按时间容差兜底匹配）
+                cur = await db.execute(
+                    """SELECT id, action FROM call_logs
+                       WHERE device_id=? AND sim_slot=? AND phone=? AND call_time=?
+                       ORDER BY id DESC LIMIT 1""",
+                    (dev_id, slot, phone, call_time)
                 )
+                existing = await cur.fetchone()
+                if existing:
+                    await db.execute(
+                        """UPDATE call_logs
+                           SET action=?, duration=?, raw_json=?
+                           WHERE id=?""",
+                        (action, duration, json.dumps(data, ensure_ascii=False), existing["id"])
+                    )
+                else:
+                    await db.execute(
+                        """INSERT INTO call_logs
+                           (device_id, sim_slot, phone, direction, action, duration, raw_json, call_time)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (dev_id, slot, phone, direction, action, duration,
+                         json.dumps(data, ensure_ascii=False), call_time)
+                    )
                 await db.commit()
             except sqlite3.IntegrityError:
                 logger.warning("webhook: call push from unknown device %r rejected", dev_id)
                 return JSONResponse({"detail": "Unknown device"}, status_code=400)
-        logger.info("webhook: call %s %s from %s (%s)", direction, action, phone, dev_id)
+        logger.info("webhook: call %s %s %s dur=%ss telStart=%s",
+                    direction, phone, action, duration, tel_start)
 
     elif msg_type in (695, 696):  # 录音上报成功 / 失败
         # 录音文件本身由设备上传到 TEL_REC_URL，这里只记录事件
