@@ -97,6 +97,26 @@ async def device_call(ip: str, token: str, cmd: str, params: dict = None, timeou
 
 
 # ── SMS polling & caching ────────────────────────────────────────
+async def _querysms_page(ip: str, token: str, slot_num: str, offset: int, limit: int = 50):
+    """拉取一页 SIM 卡短信。
+
+    设备分页语义（实测 X31v162）：
+      - p1=offset 必须精确等于已读条数（0→51条，50→0条，51→33条）
+      - p2=limit 上限 50，填 60 会报 code:101
+    设备 WiFi 不稳时会偶发超时，重试两次再放弃。
+    """
+    last = {"code": -1}
+    for attempt in range(3):
+        res = await device_call(ip, token, "querysms",
+                                {"p1": str(offset), "p2": str(limit), "p4": slot_num})
+        if res.get("code") == 0:
+            return res
+        last = res
+        if attempt < 2:
+            await asyncio.sleep(1.0)
+    return last
+
+
 async def poll_sms(device_id: str, ip: str, token: str):
     """Fetch new SMS from device and cache locally."""
     try:
@@ -107,12 +127,24 @@ async def poll_sms(device_id: str, ip: str, token: str):
             dev_name = dev_row["name"] if dev_row else device_id
 
             for slot_num in ("1", "2"):
-                res = await device_call(ip, token, "querysms", {"p1": "0", "p2": "50", "p4": slot_num})
-                if res.get("code") != 0:
-                    continue
+                # 设备 p2 上限是 50（p2=60 会报 code:101），超过 51 条时
+                # 必须分页拉取。offset 必须精确等于已读条数，不能跳号。
+                results = []
+                offset = 0
+                for _page in range(20):  # 最多 20 页 = 1020 条，防死循环
+                    page = await _querysms_page(ip, token, slot_num, offset, 50)
+                    if page.get("code") != 0:
+                        break
+                    batch = page.get("results") or []
+                    if not batch:
+                        break
+                    results.extend(batch)
+                    # 设备按条数推进 offset；本页不足一页说明到底了
+                    if len(batch) < 50:
+                        break
+                    offset += len(batch)
 
-                results = res.get("results", [])
-                if not isinstance(results, list) or len(results) == 0:
+                if not results:
                     continue
 
                 cur = await db.execute(
@@ -161,7 +193,7 @@ async def lifespan(app: FastAPI):
     logger.info("LvYou Panel stopped")
 
 
-app = FastAPI(title="Lawnet Device Panel", version="1.0", lifespan=lifespan)
+app = FastAPI(title="Lawnet Device Panel", version="1.0.1", lifespan=lifespan)
 
 
 # ── API Key Auth Middleware ─────────────────────────────────────
@@ -420,6 +452,65 @@ async def api_update_device(device_id: str, data: dict):
 # TODO: Add HMAC signature verification when device firmware supports it.
 # For now, webhook is auth-free (devices push directly).
 # Set 'webhook_ips' in config (comma separated) to whitelist specific device IPs.
+
+# 绿微 X31 固件 FORWARD_METHOD=90（WEB接口URL）推送的真实格式：
+#   p={"type":"sms","bd":"短信内容","ph":"+8613800138000","tm":"1796633457",
+#      "slt":"1","dId":"a1b2c3d4e5f6","msIsdn":"13800138000","scName":"淮安移动","cc":""}
+# 字段含义：bd=正文 ph=对端号码 tm=秒级时间戳 slt=卡槽 dId=设备ID
+#          msIsdn=本机SIM号码 scName=运营商 cc=国家码
+# 与固件旧版 type=501/502 格式（phNum/smsBd/smsTs/devId）完全不同，需归一化。
+
+# case 90 报文字段 -> 面板内部字段
+_LYWEB_SMS_MAP = {
+    "bd": "smsBd",      # 短信正文
+    "ph": "phNum",      # 对端号码
+    "tm": "smsTs",      # 秒级时间戳（不是毫秒）
+    "slt": "slot",      # 卡槽 1/2
+    "dId": "devId",     # 设备 ID
+    "scName": "simName",
+    "msIsdn": "msIsdn",
+}
+
+
+def _normalize_lyweb_payload(data: dict) -> dict:
+    """把绿微 case 90 报文归一化成面板内部结构。
+
+    兼容三种输入：
+      1. 绿微 case 90：p=<urlencoded JSON>，type 为字符串 "sms"
+      2. 旧固件 501/502：type 为整数，字段已是 phNum/smsBd/smsTs
+      3. 直接平铺 JSON
+    返回统一结构：type(501/502) + devId + slot + phNum + smsBd + smsTs
+    """
+    # 第一层：解开 p= 包装
+    raw = data.get("p")
+    if raw and isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            pass
+    if not isinstance(data, dict):
+        return {}
+
+    out = dict(data)
+    # 第二层：把 case 90 字段名搬成内部名
+    for src, dst in _LYWEB_SMS_MAP.items():
+        if src in data and dst not in out:
+            out[dst] = data[src]
+
+    # 第三层：type 归一化
+    t = out.get("type")
+    if isinstance(t, str):
+        # case 90 只有 "sms"，固件不区分收发；有 cc/对端号码按收到处理
+        t_low = t.strip().lower()
+        if t_low == "sms":
+            out["type"] = 501
+        elif t_low in ("call", "voice"):
+            out["type"] = 503
+        else:
+            out["type"] = _to_int(t, 0)
+    return out
+
+
 @app.post("/webhook")
 async def api_webhook(request: Request):
     """Receive push messages from devices (SMS, call, etc.)"""
@@ -444,12 +535,21 @@ async def api_webhook(request: Request):
             data = await request.json()
         else:
             body = await request.body()
-            from urllib.parse import unquote
-            decoded = unquote(body.decode("utf-8"))
-            data = dict(parse_qsl(decoded))
+            # 绿微固件发的是 application/x-www-form-urlencoded，但内容是
+            # p={%22type%22:...} 这种「JSON 内嵌在表单字段里」的形式。
+            # 注意：不能先 unquote 再 parse_qsl —— 那会把 %2B（+）当成空格，
+            # 导致国际号码 +8613900139000 变成 " 8613900139000"。
+            # 只交给 parse_qsl 解码一次即可。
+            data = dict(parse_qsl(body.decode("utf-8")))
     except Exception:
         logger.warning("webhook: malformed request body", exc_info=True)
         return JSONResponse({"detail": "Bad request"}, status_code=400)
+
+    if not isinstance(data, dict):
+        return JSONResponse({"detail": "Bad request"}, status_code=400)
+
+    # 归一化：兼容绿微 case 90 与旧固件 501/502 两种格式
+    data = _normalize_lyweb_payload(data)
 
     try:
         msg_type = int(data.get("type", 0))
@@ -461,7 +561,11 @@ async def api_webhook(request: Request):
         slot = f"sim{data.get('slot', 1)}"
         phone = data.get("phNum", "")
         content = data.get("smsBd", "")
-        sms_ts = _to_int(data.get("smsTs", 0)) // 1000  # ms -> seconds
+        # 旧固件 smsTs 是毫秒（13 位），绿微 case 90 的 tm 是秒（10 位）。
+        # 按数量级自适应，避免 10 位值被 //1000 变成 1970 年。
+        sms_ts = _to_int(data.get("smsTs", 0))
+        if sms_ts > 10_000_000_000:  # > 1e10 认为是毫秒
+            sms_ts //= 1000
         if not sms_ts:
             sms_ts = _to_int(data.get("msgTs", 0))
         sms_time = _fmt_ts(sms_ts)
@@ -490,7 +594,10 @@ async def api_webhook(request: Request):
         slot = f"sim{data.get('slot', 1)}"
         phone = data.get("phNum", "")
         content = data.get("smsBd", "")
-        sms_ts = _to_int(data.get("devSmsTs", data.get("msgTs", 0)))
+        # 同样自适应秒/毫秒
+        sms_ts = _to_int(data.get("devSmsTs", data.get("msgTs", data.get("smsTs", 0))))
+        if sms_ts > 10_000_000_000:
+            sms_ts //= 1000
         sms_time = _fmt_ts(sms_ts)
 
         async with db_connection() as db:
