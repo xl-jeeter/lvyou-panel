@@ -500,15 +500,33 @@ def _normalize_lyweb_payload(data: dict) -> dict:
     # 第三层：type 归一化
     t = out.get("type")
     if isinstance(t, str):
-        # case 90 只有 "sms"，固件不区分收发；有 cc/对端号码按收到处理
+        # 绿微固件的事件类型编码（见设备页 allowType）：
+        #   501 新短信到达   502 短信外发成功   503 短信外发送达报告
+        #   601 来电振铃     602 来电接通       603 来电挂断
+        #   620 去电拨号     621 去电振铃       622 去电接通   623 去电挂断
         t_low = t.strip().lower()
         if t_low == "sms":
             out["type"] = 501
-        elif t_low in ("call", "voice"):
+        elif t_low == "smsreport":
             out["type"] = 503
+        elif t_low in ("call", "voice", "calllog"):
+            # 笼统的通话事件无法区分振铃/接通/挂断，保守地当作「接通」
+            out["type"] = 602
         else:
             out["type"] = _to_int(t, 0)
     return out
+
+
+# 通话类事件：type -> (direction, action)
+_CALL_EVENTS = {
+    601: ("incoming", "ringing"),
+    602: ("incoming", "answered"),
+    603: ("incoming", "ended"),
+    620: ("outgoing", "dialing"),
+    621: ("outgoing", "ringing"),
+    622: ("outgoing", "answered"),
+    623: ("outgoing", "ended"),
+}
 
 
 @app.post("/webhook")
@@ -617,6 +635,37 @@ async def api_webhook(request: Request):
             dev_name = dev_row["name"] if dev_row else dev_id
         if inserted:  # dedupe: only notify for newly inserted rows
             asyncio.create_task(notify_new_sms(dev_name, slot, phone, content, "sent"))
+
+    elif msg_type in _CALL_EVENTS:  # 通话事件 601/602/603/620/621/622/623
+        direction, action = _CALL_EVENTS[msg_type]
+        slot = f"sim{data.get('slot', 1)}"
+        phone = data.get("phNum", "")
+        # 通话事件里时长字段各固件叫法不一，依次尝试
+        duration = _to_int(data.get("duration", data.get("dur", data.get("callDur", 0))))
+        call_ts = _to_int(data.get("smsTs", data.get("tm", data.get("msgTs", 0))))
+        if call_ts > 10_000_000_000:
+            call_ts //= 1000
+        call_time = _fmt_ts(call_ts)
+
+        async with db_connection() as db:
+            try:
+                await db.execute(
+                    """INSERT INTO call_logs
+                       (device_id, sim_slot, phone, direction, action, duration, raw_json, call_time)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (dev_id, slot, phone, direction, action, duration,
+                     json.dumps(data, ensure_ascii=False), call_time)
+                )
+                await db.commit()
+            except sqlite3.IntegrityError:
+                logger.warning("webhook: call push from unknown device %r rejected", dev_id)
+                return JSONResponse({"detail": "Unknown device"}, status_code=400)
+        logger.info("webhook: call %s %s from %s (%s)", direction, action, phone, dev_id)
+
+    elif msg_type in (695, 696):  # 录音上报成功 / 失败
+        # 录音文件本身由设备上传到 TEL_REC_URL，这里只记录事件
+        logger.info("webhook: record upload event type=%s dev=%s payload=%s",
+                    msg_type, dev_id, json.dumps(data, ensure_ascii=False)[:400])
 
     return {"status": "ok"}
 
