@@ -442,6 +442,51 @@ function toggleSmsContent(td) {
   }
 }
 
+// 获取录音二进制（带鉴权头），返回 Blob URL
+async function fetchRecBlob(callId) {
+  const r = await apiFetch(`${API}/calls/${callId}/recording`);
+  if (!r.ok) {
+    const d = await r.json().catch(() => ({}));
+    throw new Error(d.detail || ('读取录音失败 (' + r.status + ')'));
+  }
+  return await r.blob();
+}
+
+// 浏览器普遍不支持 AMR 解码，先尝试原生播放，失败则提示下载
+async function playRec(callId) {
+  try {
+    const blob = await fetchRecBlob(callId);
+    const url = URL.createObjectURL(blob);
+    const a = new Audio(url);
+    a.onerror = () => {
+      URL.revokeObjectURL(url);
+      alert('当前浏览器不支持 AMR 格式播放，请点「下载」用本地播放器打开。');
+    };
+    await a.play().catch(() => {
+      URL.revokeObjectURL(url);
+      alert('当前浏览器不支持 AMR 格式播放，请点「下载」用本地播放器打开。');
+    });
+  } catch (e) {
+    alert(e.message || '播放失败');
+  }
+}
+
+async function downloadRec(callId) {
+  try {
+    const blob = await fetchRecBlob(callId);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `call_${callId}.amr`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (e) {
+    alert(e.message || '下载失败');
+  }
+}
+
 async function loadLogs(pg) {
   if (pg) logPage = pg;
   const dev = document.getElementById('logDevFilter').value;
@@ -454,6 +499,11 @@ async function loadLogs(pg) {
     const d = await apiJson(API+'/logs?'+params);
     let html = '';
     d.items.forEach(l => {
+      const hasRec = l.rec_received && l.record_path;
+      const recCell = hasRec
+        ? `<button class="btn btn-sm" onclick="playRec(${l.id})">▶ 播放</button>`
+          + `<button class="btn btn-sm" style="margin-left:6px" onclick="downloadRec(${l.id})">下载</button>`
+        : '<span style="color:#999">无</span>';
       html += `<tr>
         <td>${fmtTime(l.call_time)}</td>
         <td>${esc(l.device_name||l.device_id)}</td>
@@ -461,6 +511,7 @@ async function loadLogs(pg) {
         <td>${esc(l.phone)}</td>
         <td>${esc(l.action)}</td>
         <td>${parseInt(l.duration)||0}秒</td>
+        <td>${recCell}</td>
       </tr>`;
     });
     document.getElementById('logTableBody').innerHTML = html || `<tr><td colspan="6"><div class="empty-state">

@@ -117,5 +117,17 @@ async def init_db():
             """)
         except Exception:
             logger.exception("create sms unique index failed")
+
+        # Migration: 录音相关字段。record_path 存加密文件的相对路径，
+        # rec_duration 存 AMR 帧数推算的时长（秒），rec_received 标记是否已收到录音。
+        for _col, _decl in (
+            ("record_path", "TEXT DEFAULT ''"),
+            ("rec_duration", "REAL DEFAULT 0"),
+            ("rec_received", "INTEGER DEFAULT 0"),
+        ):
+            try:
+                await db.execute(f"ALTER TABLE call_logs ADD COLUMN {_col} {_decl}")
+            except Exception:
+                pass
         await db.commit()
         logger.info("Database initialized at %s", DB_PATH)

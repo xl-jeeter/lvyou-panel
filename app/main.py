@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import secrets
+import re
 import sqlite3
 import time
 import urllib.parse
@@ -21,6 +22,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.database import init_db, get_db, db_connection
+from app import recording
 
 # ── Logging ────────────────────────────────────────────────────
 logging.basicConfig(
@@ -529,6 +531,105 @@ _CALL_EVENTS = {
 }
 
 
+async def _handle_record_upload(request: Request):
+    """接收设备推送的通话录音（multipart/form-data，字段名 media）。
+
+    设备把 AMR 音频放在 name="media" 的 part 里，filename 形如
+    "<telStartTs>.amr"。telStartTs 是该通电话振铃开始时刻，作为关联键。
+    录音先加密再落盘，数据库只存相对路径。
+    """
+    try:
+        form = await request.form()
+    except Exception:
+        logger.warning("record upload: cannot parse multipart", exc_info=True)
+        return JSONResponse({"detail": "Bad multipart"}, status_code=400)
+
+    upload = form.get("media")
+    if upload is None or not hasattr(upload, "read"):
+        logger.warning("record upload: missing 'media' field, keys=%s", list(form.keys()))
+        # 不是录音上传（可能是别的 multipart 请求），按成功返回避免设备重试
+        return {"status": "ok"}
+
+    audio = await upload.read()
+    filename = getattr(upload, "filename", "") or ""
+
+    # 从文件名推 telStartTs：1796684313.amr
+    tel_start = 0
+    m = re.match(r"(\d+)", filename)
+    if m:
+        tel_start = int(m.group(1))
+
+    if not audio:
+        logger.warning("record upload: empty audio, filename=%r", filename)
+        return JSONResponse({"detail": "Empty audio"}, status_code=400)
+
+    duration = recording.amr_duration_seconds(audio)
+
+    # 录音报文里没有 devId。优先用来源 IP 反查设备；若查不到再退回
+    # 「按 telStartTs 反查通话记录」——设备上传录音前必然先发过 601/602/603，
+    # 那条记录里带着 devId，比 IP 更可靠（设备换 IP 也不会错）。
+    client_ip = request.client.host if request.client else ""
+    dev_id = ""
+    try:
+        async with db_connection() as db:
+            cur = await db.execute("SELECT id FROM devices WHERE ip=?", (client_ip,))
+            row = await cur.fetchone()
+            if row:
+                dev_id = row["id"]
+            if not dev_id and tel_start:
+                # 用 telStartTs 对应的时间戳反查最近的通话记录
+                ts_str = _fmt_ts(tel_start)
+                cur = await db.execute(
+                    "SELECT device_id FROM call_logs WHERE call_time=? "
+                    "ORDER BY id DESC LIMIT 1", (ts_str,))
+                row = await cur.fetchone()
+                if row:
+                    dev_id = row["device_id"]
+    except Exception:
+        logger.exception("record upload: 查询来源设备失败 (ip=%s)", client_ip)
+    if not dev_id:
+        logger.warning("record upload: 无法确定来源设备 ip=%s telStart=%s，拒绝",
+                       client_ip, tel_start)
+        return JSONResponse({"detail": "Unknown device"}, status_code=400)
+
+    try:
+        rel = recording.save_recording(dev_id, tel_start, audio)
+    except recording.RecordCryptoError as exc:
+        logger.error("record upload: 加密或保存失败: %s", exc)
+        return JSONResponse({"detail": "Storage error"}, status_code=500)
+
+    logger.info("record upload: saved %s (%d bytes, %.1fs) dev=%s telStart=%s",
+                rel, len(audio), duration, dev_id, tel_start)
+
+    # 关联到对应通话记录：优先 (设备, telStartTs)，其次时间相近且没有录音的那条
+    try:
+        async with db_connection() as db:
+            call_time = _fmt_ts(tel_start) if tel_start else None
+            cur = await db.execute(
+                """SELECT id FROM call_logs
+                   WHERE device_id=? AND call_time=? AND (record_path IS NULL OR record_path='')
+                   ORDER BY id DESC LIMIT 1""",
+                (dev_id, call_time),
+            ) if call_time else None
+            row = await cur.fetchone() if cur else None
+            if row:
+                await db.execute(
+                    """UPDATE call_logs
+                       SET record_path=?, rec_duration=?, rec_received=1
+                       WHERE id=?""",
+                    (rel, duration, row["id"]),
+                )
+                await db.commit()
+                logger.info("record upload: 已关联到通话记录 id=%s", row["id"])
+            else:
+                logger.warning("record upload: 找不到对应通话记录 telStart=%s，"
+                               "文件已保存为 %s", tel_start, rel)
+    except Exception:
+        logger.exception("record upload: 关联通话记录失败")
+
+    return {"status": "ok"}
+
+
 @app.post("/webhook")
 async def api_webhook(request: Request):
     """Receive push messages from devices (SMS, call, etc.)"""
@@ -549,7 +650,13 @@ async def api_webhook(request: Request):
 
     try:
         ct = request.headers.get("content-type", "")
-        if "application/json" in ct:
+        if "multipart/form-data" in ct:
+            # 设备上传通话录音时是这个类型：只有一个 part，name="media"，
+            # filename="<telStartTs>.amr"，内容是 AMR-NB 音频。
+            # 录音走独立的 TEL_REC_URL，与事件 webhook 是两个入口，
+            # 但可能指向同一个路径，所以这里一并处理。
+            return await _handle_record_upload(request)
+        elif "application/json" in ct:
             data = await request.json()
         else:
             body = await request.body()
@@ -706,9 +813,17 @@ async def api_webhook(request: Request):
                     direction, phone, action, duration, tel_start)
 
     elif msg_type in (695, 696):  # 录音上报成功 / 失败
-        # 录音文件本身由设备上传到 TEL_REC_URL，这里只记录事件
-        logger.info("webhook: record upload event type=%s dev=%s payload=%s",
-                    msg_type, dev_id, json.dumps(data, ensure_ascii=False)[:400])
+        # 录音文件本身由设备上传到 TEL_REC_URL（另一条 POST），
+        # 这里收到的是结果通知。695=成功 696=失败。
+        tel_start = _to_int(data.get("telStartTs", 0))
+        if tel_start > 10_000_000_000:
+            tel_start //= 1000
+        if msg_type == 696:
+            logger.warning("webhook: 录音上报失败 dev=%s telStart=%s phNum=%s",
+                           dev_id, tel_start, data.get("phNum"))
+        else:
+            logger.info("webhook: 录音上报成功 dev=%s telStart=%s phNum=%s",
+                        dev_id, tel_start, data.get("phNum"))
 
     return {"status": "ok"}
 
@@ -924,6 +1039,38 @@ async def api_stats():
 
 
 # ── API: Call Logs ──────────────────────────────────────────────
+@app.get("/api/calls/{call_id}/recording")
+async def api_call_recording(call_id: int):
+    """下载/播放通话录音。
+
+    文件在磁盘上是加密的，这里解密后以 audio/amr 返回。
+    浏览器多数不支持直接播放 AMR，前端用 <audio> 或提示下载。
+    """
+    async with db_connection() as db:
+        cur = await db.execute(
+            "SELECT record_path, phone, call_time FROM call_logs WHERE id=?", (call_id,)
+        )
+        row = await cur.fetchone()
+    if not row:
+        raise HTTPException(404, "通话记录不存在")
+    if not row["record_path"]:
+        raise HTTPException(404, "该通话没有录音")
+
+    try:
+        audio = recording.load_recording(row["record_path"])
+    except recording.RecordCryptoError as exc:
+        logger.error("recording decrypt failed for call %s: %s", call_id, exc)
+        raise HTTPException(500, f"录音读取失败: {exc}")
+
+    fname = f"{row['call_time'].replace(':','').replace(' ','_')}_{row['phone']}.amr".replace("/", "_")
+    from fastapi.responses import Response
+    return Response(
+        content=audio,
+        media_type="audio/amr",
+        headers={"Content-Disposition": f'inline; filename="{fname}"'},
+    )
+
+
 @app.get("/api/logs")
 async def api_logs(
     device_id: str = Query(None),
@@ -1047,7 +1194,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <button class="btn btn-p" onclick="loadLogs()">搜索</button>
   </div>
   <div style="overflow-x:auto"><table class="tbl"><thead><tr>
-    <th>时间</th><th>设备</th><th>方向</th><th>号码</th><th>操作</th><th>时长</th>
+    <th>时间</th><th>设备</th><th>方向</th><th>号码</th><th>操作</th><th>时长</th><th>录音</th>
   </tr></thead><tbody id="logTableBody"></tbody></table></div>
   <div class="pg" id="logPagination"></div>
 </div>
