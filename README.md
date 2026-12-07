@@ -67,7 +67,14 @@ sudo ./install.sh install
 首次启动时服务会自动生成一个随机 API 密钥，并打印到日志：
 
 ```bash
-docker logs lvyou-panel --tail=50 | grep -i "api key"
+docker logs lvyou-panel 2>&1 | grep -A1 "首次部署"
+```
+
+会看到类似输出，第二行就是密钥：
+
+```
+首次部署：已自动生成 API 密钥，请立即保存（只显示一次）：
+    5wxWc2xmnpuy9oSLYFB5jLh6oQwTaj8sQXJ_PIhrzho
 ```
 
 把密钥填进前端「设置」页。此后所有接口请求都需要携带 `X-API-Key` 请求头。
